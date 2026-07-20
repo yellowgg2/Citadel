@@ -73,15 +73,15 @@ extension Insecure.RSA {
                 return false
             }
             
-            var clientSignature = [UInt8](repeating: 0, count: 20)
+            var clientSignature = [UInt8](repeating: 0, count: SHA512.byteCount)
             let digest = Array(digest)
-            CCryptoBoringSSL_SHA1(digest, digest.count, &clientSignature)
+            CCryptoBoringSSL_SHA512(digest, digest.count, &clientSignature)
             
             let signature = Array(signature.rawRepresentation)
             return CCryptoBoringSSL_RSA_verify(
-                NID_sha1,
+                NID_sha512,
                 clientSignature,
-                20,
+                SHA512.byteCount,
                 signature,
                 signature.count,
                 context
@@ -138,7 +138,7 @@ extension Insecure.RSA {
     }
     
     public struct Signature: ContiguousBytes, NIOSSHSignatureProtocol {
-        public static let signaturePrefix = "ssh-rsa"
+        public static let signaturePrefix = "rsa-sha2-512"
         
         public let rawRepresentation: Data
         
@@ -166,6 +166,7 @@ extension Insecure.RSA {
     
     public final class PrivateKey: NIOSSHPrivateKeyProtocol {
         public static let keyPrefix = "ssh-rsa"
+        public static let userAuthenticationAlgorithm = "rsa-sha2-512"
         
         // Private Exponent
         internal let privateExponent: UnsafeMutablePointer<BIGNUM>
@@ -230,12 +231,13 @@ extension Insecure.RSA {
                 throw CitadelError.signingError
             }
             
-            let hash = Array(Insecure.SHA1.hash(data: message))
-            let out = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+            let hash = Array(SHA512.hash(data: message))
+            let signatureCapacity = Int(CCryptoBoringSSL_RSA_size(context))
+            let out = UnsafeMutablePointer<UInt8>.allocate(capacity: signatureCapacity)
             defer { out.deallocate() }
-            var outLength: UInt32 = 4096
+            var outLength = UInt32(signatureCapacity)
             let result = CCryptoBoringSSL_RSA_sign(
-                NID_sha1,
+                NID_sha512,
                 hash,
                 Int(hash.count),
                 out,
