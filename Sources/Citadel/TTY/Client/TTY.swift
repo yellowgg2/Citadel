@@ -168,6 +168,21 @@ final class ExecCommandHandler: ChannelDuplexHandler, Sendable {
     }
 }
 
+func withTTYChannelCleanup(
+    operation: () async throws -> Void,
+    cleanup: () async throws -> Void
+) async throws {
+    do {
+        try await operation()
+    } catch {
+        let operationError = error
+        try? await cleanup()
+        throw operationError
+    }
+
+    try await cleanup()
+}
+
 extension SSHClient {
     /// Error thrown when a command exits with a non-zero status code
     public struct CommandFailed: Error {
@@ -361,14 +376,10 @@ extension SSHClient {
             try await channel.close()
         }
 
-        do {
+        try await withTTYChannelCleanup(operation: {
             let inbound = TTYOutput(sequence: output)
             try await perform(inbound, TTYStdinWriter(channel: channel))
-            try await close()
-        } catch {
-            try await close()
-            throw error
-        }
+        }, cleanup: close)
     }
 
     /// Creates a TTY session and executes the provided closure with input/output streams
@@ -410,14 +421,10 @@ extension SSHClient {
             try await channel.close()
         }
 
-        do {
+        try await withTTYChannelCleanup(operation: {
             let inbound = TTYOutput(sequence: output)
             try await perform(inbound, TTYStdinWriter(channel: channel))
-            try await close()
-        } catch {
-            try await close()
-            throw error
-        }
+        }, cleanup: close)
     }
 
     /// Executes a command via SSH exec channel with bidirectional I/O
