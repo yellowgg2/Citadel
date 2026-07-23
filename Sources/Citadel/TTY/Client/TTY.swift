@@ -180,7 +180,7 @@ func withTTYChannelCleanup(
         throw operationError
     }
 
-    try await cleanup()
+    try? await cleanup()
 }
 
 extension SSHClient {

@@ -20,7 +20,7 @@ final class TTYChannelCleanupTests: XCTestCase {
         }
     }
 
-    func testCleanupFailureStillSurfacesAfterSuccessfulOperation() async {
+    func testCleanupFailureDoesNotTurnSuccessfulRemoteCompletionIntoFailure() async {
         do {
             try await withTTYChannelCleanup(
                 operation: {},
@@ -28,11 +28,8 @@ final class TTYChannelCleanupTests: XCTestCase {
                     throw FixtureError.cleanup
                 }
             )
-            XCTFail("Expected cleanup to fail")
-        } catch let error as FixtureError {
-            XCTAssertEqual(error, .cleanup)
         } catch {
-            XCTFail("Expected cleanup error, got \(error)")
+            XCTFail("Expected successful PTY completion, got \(error)")
         }
     }
 }
