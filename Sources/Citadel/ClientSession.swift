@@ -66,6 +66,7 @@ final class ClientHandshakeHandler: ChannelInboundHandler, Sendable {
     typealias InboundIn = Any
 
     private let promise: EventLoopPromise<Void>
+    let deadline: LoginDeadline
     let logger = Logger(label: "nl.orlandos.citadel.handshake")
 
     /// A future that will be fulfilled when the handshake is complete.
@@ -77,19 +78,29 @@ final class ClientHandshakeHandler: ChannelInboundHandler, Sendable {
         let promise = eventLoop.makePromise(of: Void.self)
         self.promise = promise
 
-        eventLoop.scheduleTask(deadline: .now() + loginTimeout) {
+        self.deadline = LoginDeadline(eventLoop: eventLoop, timeout: loginTimeout) {
             promise.fail(ChannelError.connectTimeout(loginTimeout))
         }
     }
 
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         if event is UserAuthSuccessEvent {
+            self.deadline.finish()
             self.promise.succeed(())
         }
     }
 
     func errorCaught(context: ChannelHandlerContext, error: any Error) {
+        self.deadline.finish()
         self.promise.fail(error)
+    }
+
+    func handlerAdded(context: ChannelHandlerContext) {
+        self.deadline.start()
+    }
+
+    func handlerRemoved(context: ChannelHandlerContext) {
+        self.deadline.finish()
     }
     
     deinit {
@@ -108,6 +119,11 @@ public struct SSHClientSettings: Sendable {
     public var group: EventLoopGroup = MultiThreadedEventLoopGroup.singleton
     internal var channelHandlers: [ChannelHandler & Sendable] = []
     public var connectTimeout: TimeAmount = .seconds(30)
+
+    /// How long the server may take to complete the handshake and login, measured from the moment the channel is created.
+    /// Time spent waiting for the host key validator or the authentication delegate to answer does not count,
+    /// because either may be waiting for a person.
+    public var loginTimeout: TimeAmount = .seconds(10)
 
     public init(
         host: String,
@@ -169,11 +185,17 @@ final class SSHClientSession: Sendable {
     ) -> EventLoopFuture<Void> {
         let handshakeHandler = ClientHandshakeHandler(
             eventLoop: channel.eventLoop,
-            loginTimeout: .seconds(10)
+            loginTimeout: settings.loginTimeout
         )
         var clientConfiguration = SSHClientConfiguration(
-            userAuthDelegate: settings.authenticationMethod(),
-            serverAuthDelegate: settings.hostKeyValidator
+            userAuthDelegate: DeadlinePausingAuthenticationDelegate(
+                method: settings.authenticationMethod(),
+                deadline: handshakeHandler.deadline
+            ),
+            serverAuthDelegate: DeadlinePausingHostKeyValidator(
+                validator: settings.hostKeyValidator,
+                deadline: handshakeHandler.deadline
+            )
         )
         
         settings.algorithms.apply(to: &clientConfiguration)
