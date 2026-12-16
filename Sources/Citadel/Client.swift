@@ -256,7 +256,10 @@ public final class SSHClient {
         }.get()
         
         let sshHandler = try await channel.pipeline.handler(type: NIOSSHHandler.self).get()
-        let session = SSHClientSession(channel: channel, inboundChannelHandler: inboundChannelHandler, sshHandler: sshHandler)
+        let handshakeHandler = try await channel.pipeline.handler(type: ClientHandshakeHandler.self).get()
+        let session = try await handshakeHandler.authenticated.map {
+            SSHClientSession(channel: channel, inboundChannelHandler: inboundChannelHandler, sshHandler: sshHandler)
+        }.get()
         
         return SSHClient(
             session: session,

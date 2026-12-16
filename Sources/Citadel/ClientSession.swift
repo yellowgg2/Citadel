@@ -219,7 +219,7 @@ final class SSHClientSession: Sendable {
                 ),
                 handshakeHandler
             )
-            // A server that wakes up later must not reach the host key validator or the authentication delegate.
+            // Keeps a server that wakes up later from asking on behalf of an attempt that has already failed.
             handshakeHandler.authenticated.whenFailure { error in
                 if case ChannelError.connectTimeout = error {
                     channel.close(promise: nil)
@@ -252,7 +252,8 @@ final class SSHClientSession: Sendable {
         let bootstrap = ClientBootstrap(group: eventLoop).channelInitializer { channel in
             return Self.addHandlers(on: channel, inboundChannelHandler: inboundChannelHandler, settings: settings)
         }
-        .connectTimeout(settings.connectTimeout)
+        // The login clock already runs while TCP connects. Ending the attempt here first keeps its error a connect timeout.
+        .connectTimeout(min(settings.connectTimeout, settings.loginTimeout))
 //        .channelOption(ChannelOptions.autoRead, value: true)
         .channelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1)
         .channelOption(ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY), value: 1)

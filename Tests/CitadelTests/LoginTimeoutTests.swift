@@ -1,4 +1,7 @@
 import Crypto
+#if canImport(Darwin)
+import Darwin
+#endif
 import NIO
 import NIOConcurrencyHelpers
 import NIOSSH
@@ -105,6 +108,60 @@ final class LoginTimeoutTests: XCTestCase {
         try await channel.closeFuture.get()
         XCTAssertFalse(channel.isActive)
         try await server.close()
+    }
+
+    #if canImport(Darwin)
+    func testHostThatNeverAcceptsTheConnectionReportsATimeout() async throws {
+        // A listener whose backlog is full leaves further connection attempts unanswered.
+        let listener = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(listener) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listener, $0, length) == 0 && listen(listener, 1) == 0
+                    && getsockname(listener, $0, &length) == 0
+            }
+        }
+        XCTAssertTrue(bound)
+        var fillers: [Int32] = []
+        defer { fillers.forEach { close($0) } }
+        for _ in 0..<16 {
+            let filler = socket(AF_INET, SOCK_STREAM, 0)
+            _ = fcntl(filler, F_SETFL, O_NONBLOCK)
+            _ = withUnsafePointer(to: &address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(filler, $0, length) }
+            }
+            fillers.append(filler)
+        }
+
+        do {
+            _ = try await SSHClient.connect(to: settings(port: Int(UInt16(bigEndian: address.sin_port))))
+            XCTFail("Expected the connection to time out")
+        } catch let error as NIOConnectionError {
+            guard case ChannelError.connectTimeout? = error.connectionErrors.last?.error as? ChannelError else {
+                return XCTFail("Expected connectTimeout, got \(error)")
+            }
+        } catch ChannelError.connectTimeout {
+        } catch {
+            XCTFail("Expected connectTimeout, got \(error)")
+        }
+    }
+    #endif
+
+    func testExistingChannelWithAuthenticationMethodConnects() async throws {
+        try await withServer { port in
+            let channel = try await self.rawChannel(to: port)
+            let client = try await SSHClient.connect(
+                on: channel,
+                authenticationMethod: .passwordBased(username: "fixture", password: "fixture"),
+                hostKeyValidator: .acceptAnything()
+            )
+            XCTAssertTrue(client.isConnected)
+            try await client.close()
+        }
     }
 
     private func rawChannel(to port: Int) async throws -> Channel {
