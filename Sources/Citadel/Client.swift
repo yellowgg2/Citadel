@@ -173,11 +173,13 @@ public final class SSHClient {
         settings: SSHClientSettings
     ) async throws -> SSHClient {
         let inboundChannelHandler = SSHClientInboundChannelHandler()
-        try await SSHClientSession.addHandlers(
-            on: channel,
-            inboundChannelHandler: inboundChannelHandler,
-            settings: settings
-        ).get()
+        try await channel.eventLoop.flatSubmit {
+            SSHClientSession.addHandlers(
+                on: channel,
+                inboundChannelHandler: inboundChannelHandler,
+                settings: settings
+            )
+        }.get()
         
         let sshHandler = try await channel.pipeline.handler(type: NIOSSHHandler.self).get()
         let handshakeHandler = try await channel.pipeline.handler(type: ClientHandshakeHandler.self).get()
@@ -242,13 +244,16 @@ public final class SSHClient {
         protocolOptions: Set<SSHProtocolOption> = []
     ) async throws -> SSHClient {
         let inboundChannelHandler = SSHClientInboundChannelHandler()
-        try await SSHClientSession.addHandlers(
-            on: channel,
-            authenticationMethod: authenticationMethod(),
-            inboundChannelHandler: inboundChannelHandler,
-            hostKeyValidator: hostKeyValidator,
-            protocolOptions: protocolOptions
-        ).get()
+        let initialAuthenticationMethod = authenticationMethod()
+        try await channel.eventLoop.flatSubmit {
+            SSHClientSession.addHandlers(
+                on: channel,
+                authenticationMethod: initialAuthenticationMethod,
+                inboundChannelHandler: inboundChannelHandler,
+                hostKeyValidator: hostKeyValidator,
+                protocolOptions: protocolOptions
+            )
+        }.get()
         
         let sshHandler = try await channel.pipeline.handler(type: NIOSSHHandler.self).get()
         let session = SSHClientSession(channel: channel, inboundChannelHandler: inboundChannelHandler, sshHandler: sshHandler)

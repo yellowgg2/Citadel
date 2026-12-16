@@ -1,5 +1,6 @@
 import Crypto
 import NIO
+import NIOConcurrencyHelpers
 import NIOSSH
 import XCTest
 @testable import Citadel
@@ -45,21 +46,90 @@ final class LoginTimeoutTests: XCTestCase {
         }
     }
 
-    func testServerThatHangsUpWhileCredentialIsPendingFailsWithoutWaitingForTheAnswer() async throws {
-        let started = NIODeadline.now()
-        try await withServer(hangsUpAfter: .milliseconds(300)) { port in
-            do {
-                let client = try await SSHClient.connect(
-                    to: self.settings(port: port, credentialDelay: .seconds(4))
-                )
-                try? await client.close()
-                XCTFail("Expected the connection to fail")
-            } catch ChannelError.connectTimeout {
-                XCTFail("The server hung up; this is not a login timeout")
-            } catch {
-                XCTAssertLessThan(NIODeadline.now() - started, .seconds(2))
-            }
+    func testServerThatStallsAfterHostKeyAnswerStillTimesOut() async throws {
+        try await withServer(answersAuthentication: false) { port in
+            await self.assertLoginTimesOut(self.settings(port: port, hostKeyDelay: self.userDelay))
         }
+    }
+
+    func testServerGetsTheFullLimitAfterAnAnswer() async throws {
+        // 500 ms of server work on each side of the answer is within the limit, although the sum is not.
+        try await withServer(authenticationDelay: .milliseconds(500)) { port in
+            let client = try await SSHClient.connect(
+                to: self.settings(port: port, hostKeyDelay: .milliseconds(500), credentialDelay: self.userDelay)
+            )
+            try await client.close()
+        }
+    }
+
+    func testServerThatHangsUpWhileCredentialIsPendingFailsWithoutWaitingForTheAnswer() async throws {
+        try await withServer(hangsUpAfter: .milliseconds(500)) { port in
+            let password = DelayedPassword(delay: .seconds(4))
+            let settings = self.settings(port: port, password: password)
+            await self.assertHangUpFails { try await SSHClient.connect(to: settings) }
+            XCTAssertTrue(password.wasAsked.withLockedValue { $0 })
+        }
+    }
+
+    func testExistingChannelConnectsAfterSlowAnswer() async throws {
+        try await withServer { port in
+            let channel = try await self.rawChannel(to: port)
+            let client = try await SSHClient.connect(
+                on: channel,
+                settings: self.settings(port: port, credentialDelay: self.userDelay)
+            )
+            try await client.close()
+        }
+    }
+
+    func testExistingChannelThatHangsUpWhileCredentialIsPendingFails() async throws {
+        try await withServer(hangsUpAfter: .milliseconds(500)) { port in
+            let channel = try await self.rawChannel(to: port)
+            let password = DelayedPassword(delay: .seconds(4))
+            let settings = self.settings(port: port, password: password)
+            await self.assertHangUpFails { try await SSHClient.connect(on: channel, settings: settings) }
+            XCTAssertTrue(password.wasAsked.withLockedValue { $0 })
+        }
+    }
+
+    func testTimeoutClosesTheConnection() async throws {
+        let server = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+            .bind(host: "127.0.0.1", port: 0)
+            .get()
+        let port = try XCTUnwrap(server.localAddress?.port)
+        let channel = try await rawChannel(to: port)
+        do {
+            _ = try await SSHClient.connect(on: channel, settings: settings(port: port))
+            XCTFail("Expected the login to time out")
+        } catch {}
+        try await channel.closeFuture.get()
+        XCTAssertFalse(channel.isActive)
+        try await server.close()
+    }
+
+    private func rawChannel(to port: Int) async throws -> Channel {
+        try await ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+            .connect(host: "127.0.0.1", port: port)
+            .get()
+    }
+
+    private func assertHangUpFails(
+        _ connect: @escaping @Sendable () async throws -> SSHClient,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        let finished = expectation(description: "connect finished")
+        Task {
+            defer { finished.fulfill() }
+            do {
+                let client = try await connect()
+                try? await client.close()
+                XCTFail("Expected the connection to fail", file: file, line: line)
+            } catch ChannelError.connectTimeout {
+                XCTFail("The server hung up; this is not a login timeout", file: file, line: line)
+            } catch {}
+        }
+        await fulfillment(of: [finished], timeout: 2)
     }
 
     // MARK: - Fixtures
@@ -67,12 +137,14 @@ final class LoginTimeoutTests: XCTestCase {
     private func settings(
         port: Int,
         hostKeyDelay: TimeAmount = .zero,
-        credentialDelay: TimeAmount = .zero
+        credentialDelay: TimeAmount = .zero,
+        password: DelayedPassword? = nil
     ) -> SSHClientSettings {
+        let password = password ?? DelayedPassword(delay: credentialDelay)
         var settings = SSHClientSettings(
             host: "127.0.0.1",
             port: port,
-            authenticationMethod: { .custom(DelayedPassword(delay: credentialDelay)) },
+            authenticationMethod: { .custom(password) },
             hostKeyValidator: .custom(DelayedHostKeyApproval(delay: hostKeyDelay))
         )
         settings.loginTimeout = loginTimeout
@@ -84,12 +156,16 @@ final class LoginTimeoutTests: XCTestCase {
         file: StaticString = #filePath,
         line: UInt = #line
     ) async {
+        let started = NIODeadline.now()
         do {
             let client = try await SSHClient.connect(to: settings)
             try? await client.close()
             XCTFail("Expected the login to time out", file: file, line: line)
         } catch ChannelError.connectTimeout(let timeout) {
             XCTAssertEqual(timeout, loginTimeout, file: file, line: line)
+            XCTAssertLessThan(
+                NIODeadline.now() - started, userDelay + loginTimeout + .seconds(1), file: file, line: line
+            )
         } catch {
             XCTFail("Expected connectTimeout, got \(error)", file: file, line: line)
         }
@@ -98,6 +174,7 @@ final class LoginTimeoutTests: XCTestCase {
     /// With `hangsUpAfter`, a relay in front of the server drops the connection.
     private func withServer(
         answersAuthentication: Bool = true,
+        authenticationDelay: TimeAmount = .zero,
         hangsUpAfter hangUpDelay: TimeAmount? = nil,
         _ body: (Int) async throws -> Void
     ) async throws {
@@ -106,7 +183,7 @@ final class LoginTimeoutTests: XCTestCase {
             host: "127.0.0.1",
             port: port,
             hostKeys: [NIOSSHPrivateKey(ed25519Key: .init())],
-            authenticationDelegate: PasswordServer(answers: answersAuthentication)
+            authenticationDelegate: PasswordServer(answers: answersAuthentication, delay: authenticationDelay)
         )
         do {
             if let hangUpDelay {
@@ -166,6 +243,7 @@ private final class Forwarder: ChannelInboundHandler, Sendable {
 
 private final class DelayedPassword: NIOSSHClientUserAuthenticationDelegate, Sendable {
     let delay: TimeAmount
+    let wasAsked = NIOLockedValueBox(false)
 
     init(delay: TimeAmount) {
         self.delay = delay
@@ -175,6 +253,7 @@ private final class DelayedPassword: NIOSSHClientUserAuthenticationDelegate, Sen
         availableMethods: NIOSSHAvailableUserAuthenticationMethods,
         nextChallengePromise: EventLoopPromise<NIOSSHUserAuthenticationOffer?>
     ) {
+        wasAsked.withLockedValue { $0 = true }
         nextChallengePromise.futureResult.eventLoop.scheduleTask(in: delay) {
             nextChallengePromise.succeed(
                 NIOSSHUserAuthenticationOffer(
@@ -203,10 +282,12 @@ private final class DelayedHostKeyApproval: NIOSSHClientServerAuthenticationDele
 
 private final class PasswordServer: NIOSSHServerUserAuthenticationDelegate, Sendable {
     let answers: Bool
+    let delay: TimeAmount
     let supportedAuthenticationMethods: NIOSSHAvailableUserAuthenticationMethods = .password
 
-    init(answers: Bool) {
+    init(answers: Bool, delay: TimeAmount) {
         self.answers = answers
+        self.delay = delay
     }
 
     func requestReceived(
@@ -214,7 +295,9 @@ private final class PasswordServer: NIOSSHServerUserAuthenticationDelegate, Send
         responsePromise: EventLoopPromise<NIOSSHUserAuthenticationOutcome>
     ) {
         if answers {
-            responsePromise.succeed(.success)
+            responsePromise.futureResult.eventLoop.scheduleTask(in: delay) {
+                responsePromise.succeed(.success)
+            }
         } else {
             // Stays silent until the client has given up, then releases the promise.
             responsePromise.futureResult.eventLoop.scheduleTask(in: .seconds(5)) {

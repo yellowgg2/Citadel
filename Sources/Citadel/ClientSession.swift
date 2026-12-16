@@ -99,12 +99,15 @@ final class ClientHandshakeHandler: ChannelInboundHandler, Sendable {
         self.deadline.start()
     }
 
+    /// Callers may hold on to this handler while they wait, so a closed channel must fail the login here, not in `deinit`.
     func handlerRemoved(context: ChannelHandlerContext) {
         self.deadline.finish()
+        self.promise.fail(Disconnected())
     }
     
+    private struct Disconnected: Error {}
+
     deinit {
-        struct Disconnected: Error {}
         self.promise.fail(Disconnected())
     }
 }
@@ -120,9 +123,10 @@ public struct SSHClientSettings: Sendable {
     internal var channelHandlers: [ChannelHandler & Sendable] = []
     public var connectTimeout: TimeAmount = .seconds(30)
 
-    /// How long the server may take to complete the handshake and login, measured from the moment the channel is created.
-    /// Time spent waiting for the host key validator or the authentication delegate to answer does not count,
-    /// because either may be waiting for a person.
+    /// How long the server may keep the handshake and login waiting, starting when the channel is created.
+    /// The clock stops while the host key validator or the authentication delegate works, because either may be
+    /// waiting for a person, and starts over once it answers. A delegate that never answers is therefore not
+    /// bounded by this limit.
     public var loginTimeout: TimeAmount = .seconds(10)
 
     public init(
@@ -215,6 +219,12 @@ final class SSHClientSession: Sendable {
                 ),
                 handshakeHandler
             )
+            // A server that wakes up later must not reach the host key validator or the authentication delegate.
+            handshakeHandler.authenticated.whenFailure { error in
+                if case ChannelError.connectTimeout = error {
+                    channel.close(promise: nil)
+                }
+            }
             return channel.eventLoop.makeSucceededVoidFuture()
         } catch {
             return channel.eventLoop.makeFailedFuture(error)

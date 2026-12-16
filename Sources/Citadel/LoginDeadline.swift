@@ -4,28 +4,27 @@ import NIOSSH
 /// Bounds how long the server may keep a login waiting.
 ///
 /// The clock stops while the application answers a host key or credential question, because the answer
-/// may come from a person, and continues with the remaining time once the answer is available.
+/// may come from a person. The server gets the full limit again after each answer, so time it already
+/// used cannot turn a slow answer into a failed login.
 ///
 /// All state is confined to `eventLoop`.
 final class LoginDeadline: @unchecked Sendable {
     private let eventLoop: EventLoop
     private let onExpiry: @Sendable () -> Void
-    private var remaining: TimeAmount
-    private var startedAt: NIODeadline?
+    private let timeout: TimeAmount
     private var expiry: Scheduled<Void>?
     private var isFinished = false
 
     init(eventLoop: EventLoop, timeout: TimeAmount, onExpiry: @escaping @Sendable () -> Void) {
         self.eventLoop = eventLoop
-        self.remaining = timeout
+        self.timeout = timeout
         self.onExpiry = onExpiry
     }
 
     func start() {
         eventLoop.preconditionInEventLoop()
         guard !isFinished, expiry == nil else { return }
-        startedAt = .now()
-        expiry = eventLoop.scheduleTask(in: remaining) { [self] in
+        expiry = eventLoop.scheduleTask(in: timeout) { [self] in
             finish()
             onExpiry()
         }
@@ -41,10 +40,6 @@ final class LoginDeadline: @unchecked Sendable {
     /// Stops the clock until `answer` completes.
     func pause<Answer>(until answer: EventLoopFuture<Answer>) {
         eventLoop.preconditionInEventLoop()
-        if let startedAt {
-            remaining = max(.zero, remaining - (.now() - startedAt))
-        }
-        startedAt = nil
         expiry?.cancel()
         expiry = nil
         answer.hop(to: eventLoop).whenComplete { [self] _ in start() }
