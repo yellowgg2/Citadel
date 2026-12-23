@@ -112,6 +112,36 @@ final class ClientHandshakeHandler: ChannelInboundHandler, Sendable {
     }
 }
 
+/// How the operating system checks whether the other side of a quiet TCP connection still answers.
+public struct SSHTCPKeepalive: Hashable, Sendable {
+    /// Seconds without traffic before the first check.
+    public var idleSeconds: Int32
+    /// Seconds between checks that get no answer.
+    public var intervalSeconds: Int32
+    /// Checks without an answer after which the connection is closed.
+    public var maximumMissedChecks: Int32
+
+    public init(idleSeconds: Int32, intervalSeconds: Int32, maximumMissedChecks: Int32) {
+        self.idleSeconds = idleSeconds
+        self.intervalSeconds = intervalSeconds
+        self.maximumMissedChecks = maximumMissedChecks
+    }
+
+    #if canImport(Darwin)
+    static let idleOption = TCP_KEEPALIVE
+    #else
+    static let idleOption = TCP_KEEPIDLE
+    #endif
+
+    func apply(to bootstrap: ClientBootstrap) -> ClientBootstrap {
+        bootstrap
+            .channelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_KEEPALIVE), value: 1)
+            .channelOption(ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), Self.idleOption), value: idleSeconds)
+            .channelOption(ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_KEEPINTVL), value: intervalSeconds)
+            .channelOption(ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_KEEPCNT), value: maximumMissedChecks)
+    }
+}
+
 public struct SSHClientSettings: Sendable {
     public var host: String
     public var port: Int
@@ -128,6 +158,10 @@ public struct SSHClientSettings: Sendable {
     /// waiting for a person, and starts over once it answers. A delegate that never answers is therefore not
     /// bounded by this limit.
     public var loginTimeout: TimeAmount = .seconds(10)
+
+    /// When set, the operating system checks on a quiet connection and closes it if the server is gone.
+    /// Only applies to connections made from these settings, not to an existing channel.
+    public var tcpKeepalive: SSHTCPKeepalive?
 
     public init(
         host: String,
@@ -249,7 +283,7 @@ final class SSHClientSession: Sendable {
             option.apply(to: &clientConfiguration)
         }
         
-        let bootstrap = ClientBootstrap(group: eventLoop).channelInitializer { channel in
+        var bootstrap = ClientBootstrap(group: eventLoop).channelInitializer { channel in
             return Self.addHandlers(on: channel, inboundChannelHandler: inboundChannelHandler, settings: settings)
         }
         // The login clock already runs while TCP connects. Ending the attempt here first keeps its error a connect timeout.
@@ -258,6 +292,10 @@ final class SSHClientSession: Sendable {
         .channelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1)
         .channelOption(ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY), value: 1)
         
+        if let tcpKeepalive = settings.tcpKeepalive {
+            bootstrap = tcpKeepalive.apply(to: bootstrap)
+        }
+
         return try await bootstrap.connect(host: settings.host, port: settings.port).flatMap { channel in
             channel.pipeline.handler(type: ClientHandshakeHandler.self).flatMap { handshakeHandler in
                 handshakeHandler.authenticated
