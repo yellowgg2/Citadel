@@ -51,23 +51,81 @@ public enum ExecCommandOutput {
     case stderr(ByteBuffer)
 }
 
+/// Stops reading from a channel while too much of its output is unread. The SSH window of the channel then
+/// runs out, so the server has to wait as well.
+///
+/// The limits are for what waits here. The channel itself can hold one more window.
+final class TTYOutputPacer: Sendable {
+    static let pausesAt = 256 * 1024
+    static let resumesAt = 128 * 1024
+
+    private struct State {
+        var unreadByteCount = 0
+        var isPaused = false
+    }
+
+    private let state = NIOLockedValueBox(State())
+
+    /// Call this on the event loop of the channel, and before a reader can get the output.
+    func didReceive(_ output: ByteBuffer, on channel: Channel) {
+        let pauses = state.withLockedValue { state in
+            state.unreadByteCount += output.readableBytes
+            guard !state.isPaused, state.unreadByteCount >= Self.pausesAt else { return false }
+            state.isPaused = true
+            return true
+        }
+        if pauses {
+            _ = channel.setOption(ChannelOptions.autoRead, value: false)
+        }
+    }
+
+    func didRead(_ output: ByteBuffer, from channel: Channel) {
+        let resumes = state.withLockedValue { state in
+            state.unreadByteCount -= output.readableBytes
+            guard state.isPaused, state.unreadByteCount <= Self.resumesAt else { return false }
+            state.isPaused = false
+            return true
+        }
+        guard resumes else { return }
+        channel.eventLoop.execute {
+            // More may have arrived since, and that pauses the channel at once.
+            guard !self.state.withLockedValue({ $0.isPaused }) else { return }
+            _ = channel.setOption(ChannelOptions.autoRead, value: true)
+            channel.read()
+        }
+    }
+}
+
 /// An async sequence that provides TTY output data
+///
+/// The server is held back while its output is not read, so read it for as long as the session is open.
 @available(macOS 15.0, *)
 public struct TTYOutput: AsyncSequence {
     internal let sequence: AsyncThrowingStream<ExecCommandOutput, Error>
+    internal let pacer: TTYOutputPacer
+    internal let channel: Channel
     public typealias Element = ExecCommandOutput
 
     public struct AsyncIterator: AsyncIteratorProtocol {
         public typealias Element = ExecCommandOutput
         var iterator: AsyncThrowingStream<ExecCommandOutput, Error>.AsyncIterator
+        let pacer: TTYOutputPacer
+        let channel: Channel
 
         public mutating func next() async throws -> ExecCommandOutput? {
-            try await iterator.next()
+            let output = try await iterator.next()
+            switch output {
+            case .stdout(let buffer), .stderr(let buffer):
+                pacer.didRead(buffer, from: channel)
+            case nil:
+                break
+            }
+            return output
         }
     }
 
     public func makeAsyncIterator() -> AsyncIterator {
-        AsyncIterator(iterator: sequence.makeAsyncIterator())
+        AsyncIterator(iterator: sequence.makeAsyncIterator(), pacer: pacer, channel: channel)
     }
 }
 
@@ -283,7 +341,8 @@ extension SSHClient {
 
     internal func _executeCommandStream(
         environment: [SSHChannelRequestEvent.EnvironmentRequest] = [],
-        mode: CommandMode
+        mode: CommandMode,
+        pacer: TTYOutputPacer? = nil
     ) async throws -> (channel: Channel, output: AsyncThrowingStream<ExecCommandOutput, Error>) {
         let (stream, streamContinuation) = AsyncThrowingStream<ExecCommandOutput, Error>.makeStream()
 
@@ -293,8 +352,10 @@ extension SSHClient {
         let handler = ExecCommandHandler(logger: logger) { channel, output in
             switch output {
             case .stdout(let stdout):
+                pacer?.didReceive(stdout, on: channel)
                 streamContinuation.yield(.stdout(stdout))
             case .stderr(let stderr):
+                pacer?.didReceive(stderr, on: channel)
                 streamContinuation.yield(.stderr(stderr))
             case .eof(let error):
                 self.logger.debug("EOF triggered, ending the command stream.")
@@ -367,9 +428,11 @@ extension SSHClient {
         environment: [SSHChannelRequestEvent.EnvironmentRequest] = [],
         perform: (_ inbound: TTYOutput, _ outbound: TTYStdinWriter) async throws -> Void
     ) async throws {
+        let pacer = TTYOutputPacer()
         let (channel, output) = try await _executeCommandStream(
             environment: environment,
-            mode: .pty(request)
+            mode: .pty(request),
+            pacer: pacer
         )
 
         func close() async throws {
@@ -377,7 +440,7 @@ extension SSHClient {
         }
 
         try await withTTYChannelCleanup(operation: {
-            let inbound = TTYOutput(sequence: output)
+            let inbound = TTYOutput(sequence: output, pacer: pacer, channel: channel)
             try await perform(inbound, TTYStdinWriter(channel: channel))
         }, cleanup: close)
     }
@@ -412,9 +475,11 @@ extension SSHClient {
         environment: [SSHChannelRequestEvent.EnvironmentRequest] = [],
         perform: (_ inbound: TTYOutput, _ outbound: TTYStdinWriter) async throws -> Void
     ) async throws {
+        let pacer = TTYOutputPacer()
         let (channel, output) = try await _executeCommandStream(
             environment: environment,
-            mode: .tty(command: nil)
+            mode: .tty(command: nil),
+            pacer: pacer
         )
 
         func close() async throws {
@@ -422,7 +487,7 @@ extension SSHClient {
         }
 
         try await withTTYChannelCleanup(operation: {
-            let inbound = TTYOutput(sequence: output)
+            let inbound = TTYOutput(sequence: output, pacer: pacer, channel: channel)
             try await perform(inbound, TTYStdinWriter(channel: channel))
         }, cleanup: close)
     }
@@ -465,9 +530,11 @@ extension SSHClient {
         environment: [SSHChannelRequestEvent.EnvironmentRequest] = [],
         perform: (_ inbound: TTYOutput, _ outbound: TTYStdinWriter) async throws -> Void
     ) async throws {
+        let pacer = TTYOutputPacer()
         let (channel, output) = try await _executeCommandStream(
             environment: environment,
-            mode: .command(command)
+            mode: .command(command),
+            pacer: pacer
         )
 
         func close() async throws {
@@ -475,7 +542,7 @@ extension SSHClient {
         }
 
         do {
-            let inbound = TTYOutput(sequence: output)
+            let inbound = TTYOutput(sequence: output, pacer: pacer, channel: channel)
             try await perform(inbound, TTYStdinWriter(channel: channel))
             try await close()
         } catch {
