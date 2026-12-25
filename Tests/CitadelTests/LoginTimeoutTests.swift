@@ -110,6 +110,32 @@ final class LoginTimeoutTests: XCTestCase {
         try await server.close()
     }
 
+    func testRejectedCredentialClosesTheConnection() async throws {
+        try await withServer(outcome: .failure) { port in
+            await self.assertLoginFailureCloses(try await self.rawChannel(to: port), self.settings(port: port)) {
+                if case SSHClientError.allAuthenticationOptionsFailed = $0 { true } else { false }
+            }
+        }
+    }
+
+    func testCredentialThatCannotBeGivenClosesTheConnection() async throws {
+        try await withServer { port in
+            var settings = self.settings(port: port)
+            settings.authenticationMethod = { .custom(NoPassword()) }
+            await self.assertLoginFailureCloses(try await self.rawChannel(to: port), settings) {
+                $0 is NoPassword.Cancelled
+            }
+        }
+    }
+
+    func testRejectedHostKeyClosesTheConnection() async throws {
+        try await withServer { port in
+            var settings = self.settings(port: port)
+            settings.hostKeyValidator = .trustedKeys([])
+            await self.assertLoginFailureCloses(try await self.rawChannel(to: port), settings) { $0 is InvalidHostKey }
+        }
+    }
+
     #if canImport(Darwin)
     func testHostThatNeverAcceptsTheConnectionReportsATimeout() async throws {
         // A listener whose backlog is full leaves further connection attempts unanswered.
@@ -168,6 +194,25 @@ final class LoginTimeoutTests: XCTestCase {
         try await ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .connect(host: "127.0.0.1", port: port)
             .get()
+    }
+
+    /// The server in these tests never hangs up itself. The error shows that the login clock did not end the login.
+    private func assertLoginFailureCloses(
+        _ channel: Channel,
+        _ settings: SSHClientSettings,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        isExpected: (any Error) -> Bool
+    ) async {
+        do {
+            _ = try await SSHClient.connect(on: channel, settings: settings)
+            XCTFail("Expected the login to fail", file: file, line: line)
+        } catch {
+            XCTAssertTrue(isExpected(error), "\(error)", file: file, line: line)
+        }
+        let closed = expectation(description: "connection closed")
+        channel.closeFuture.whenComplete { _ in closed.fulfill() }
+        await fulfillment(of: [closed], timeout: 1)
     }
 
     private func assertHangUpFails(
@@ -231,6 +276,7 @@ final class LoginTimeoutTests: XCTestCase {
     /// With `hangsUpAfter`, a relay in front of the server drops the connection.
     private func withServer(
         answersAuthentication: Bool = true,
+        outcome: NIOSSHUserAuthenticationOutcome = .success,
         authenticationDelay: TimeAmount = .zero,
         hangsUpAfter hangUpDelay: TimeAmount? = nil,
         _ body: (Int) async throws -> Void
@@ -240,7 +286,9 @@ final class LoginTimeoutTests: XCTestCase {
             host: "127.0.0.1",
             port: port,
             hostKeys: [NIOSSHPrivateKey(ed25519Key: .init())],
-            authenticationDelegate: PasswordServer(answers: answersAuthentication, delay: authenticationDelay)
+            authenticationDelegate: PasswordServer(
+                answers: answersAuthentication, outcome: outcome, delay: authenticationDelay
+            )
         )
         do {
             if let hangUpDelay {
@@ -323,6 +371,17 @@ private final class DelayedPassword: NIOSSHClientUserAuthenticationDelegate, Sen
     }
 }
 
+private struct NoPassword: NIOSSHClientUserAuthenticationDelegate {
+    struct Cancelled: Error {}
+
+    func nextAuthenticationType(
+        availableMethods: NIOSSHAvailableUserAuthenticationMethods,
+        nextChallengePromise: EventLoopPromise<NIOSSHUserAuthenticationOffer?>
+    ) {
+        nextChallengePromise.fail(Cancelled())
+    }
+}
+
 private final class DelayedHostKeyApproval: NIOSSHClientServerAuthenticationDelegate, Sendable {
     let delay: TimeAmount
 
@@ -339,11 +398,13 @@ private final class DelayedHostKeyApproval: NIOSSHClientServerAuthenticationDele
 
 private final class PasswordServer: NIOSSHServerUserAuthenticationDelegate, Sendable {
     let answers: Bool
+    let outcome: NIOSSHUserAuthenticationOutcome
     let delay: TimeAmount
     let supportedAuthenticationMethods: NIOSSHAvailableUserAuthenticationMethods = .password
 
-    init(answers: Bool, delay: TimeAmount) {
+    init(answers: Bool, outcome: NIOSSHUserAuthenticationOutcome, delay: TimeAmount) {
         self.answers = answers
+        self.outcome = outcome
         self.delay = delay
     }
 
@@ -353,7 +414,7 @@ private final class PasswordServer: NIOSSHServerUserAuthenticationDelegate, Send
     ) {
         if answers {
             responsePromise.futureResult.eventLoop.scheduleTask(in: delay) {
-                responsePromise.succeed(.success)
+                responsePromise.succeed(self.outcome)
             }
         } else {
             // Stays silent until the client has given up, then releases the promise.

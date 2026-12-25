@@ -165,7 +165,7 @@ public final class SSHClient {
         )
     }
 
-    /// Connects to an SSH server.
+    /// Connects to an SSH server. A login that fails closes `channel`.
     /// - settings: The settings to use for the connection.
     /// - Returns: An SSH client.
     public static func connect(
@@ -173,18 +173,14 @@ public final class SSHClient {
         settings: SSHClientSettings
     ) async throws -> SSHClient {
         let inboundChannelHandler = SSHClientInboundChannelHandler()
-        try await channel.eventLoop.flatSubmit {
+        let session = try await channel.eventLoop.flatSubmit {
             SSHClientSession.addHandlers(
                 on: channel,
                 inboundChannelHandler: inboundChannelHandler,
                 settings: settings
-            )
-        }.get()
-        
-        let sshHandler = try await channel.pipeline.handler(type: NIOSSHHandler.self).get()
-        let handshakeHandler = try await channel.pipeline.handler(type: ClientHandshakeHandler.self).get()
-        let session = try await handshakeHandler.authenticated.map {
-            SSHClientSession(channel: channel, inboundChannelHandler: inboundChannelHandler, sshHandler: sshHandler)
+            ).flatMap {
+                SSHClientSession.authenticated(on: channel, inboundChannelHandler: inboundChannelHandler)
+            }
         }.get()
 
         return SSHClient(
@@ -228,7 +224,7 @@ public final class SSHClient {
         )
     }
     
-    /// Connects to an SSH server.
+    /// Connects to an SSH server. A login that fails closes `channel`.
     /// - Parameters:
     ///  - channel: The channel to use for the connection.
     /// - authenticationMethod: The authentication method to use. See `SSHAuthenticationMethod` for more information.
@@ -245,20 +241,16 @@ public final class SSHClient {
     ) async throws -> SSHClient {
         let inboundChannelHandler = SSHClientInboundChannelHandler()
         let initialAuthenticationMethod = authenticationMethod()
-        try await channel.eventLoop.flatSubmit {
+        let session = try await channel.eventLoop.flatSubmit {
             SSHClientSession.addHandlers(
                 on: channel,
                 authenticationMethod: initialAuthenticationMethod,
                 inboundChannelHandler: inboundChannelHandler,
                 hostKeyValidator: hostKeyValidator,
                 protocolOptions: protocolOptions
-            )
-        }.get()
-        
-        let sshHandler = try await channel.pipeline.handler(type: NIOSSHHandler.self).get()
-        let handshakeHandler = try await channel.pipeline.handler(type: ClientHandshakeHandler.self).get()
-        let session = try await handshakeHandler.authenticated.map {
-            SSHClientSession(channel: channel, inboundChannelHandler: inboundChannelHandler, sshHandler: sshHandler)
+            ).flatMap {
+                SSHClientSession.authenticated(on: channel, inboundChannelHandler: inboundChannelHandler)
+            }
         }.get()
         
         return SSHClient(

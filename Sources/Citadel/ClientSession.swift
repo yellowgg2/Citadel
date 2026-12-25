@@ -253,15 +253,29 @@ final class SSHClientSession: Sendable {
                 ),
                 handshakeHandler
             )
-            // Keeps a server that wakes up later from asking on behalf of an attempt that has already failed.
-            handshakeHandler.authenticated.whenFailure { error in
-                if case ChannelError.connectTimeout = error {
-                    channel.close(promise: nil)
-                }
+            // Nobody gets to own a connection whose login failed. Left open, it stays until the server drops it, and a
+            // server that wakes up later asks on behalf of an attempt that is over.
+            handshakeHandler.authenticated.whenFailure { _ in
+                channel.close(promise: nil)
             }
             return channel.eventLoop.makeSucceededVoidFuture()
         } catch {
             return channel.eventLoop.makeFailedFuture(error)
+        }
+    }
+
+    /// The session, once the login succeeds. Has to follow `addHandlers` in the same turn of the event loop: a login that
+    /// fails closes the channel, and looking for the handlers after that would hide why it failed.
+    static func authenticated(
+        on channel: Channel,
+        inboundChannelHandler: SSHClientInboundChannelHandler
+    ) -> EventLoopFuture<SSHClientSession> {
+        channel.pipeline.handler(type: ClientHandshakeHandler.self).flatMap { handshakeHandler in
+            handshakeHandler.authenticated
+        }.flatMap {
+            channel.pipeline.handler(type: NIOSSHHandler.self)
+        }.map { sshHandler in
+            SSHClientSession(channel: channel, inboundChannelHandler: inboundChannelHandler, sshHandler: sshHandler)
         }
     }
 
@@ -297,13 +311,7 @@ final class SSHClientSession: Sendable {
         }
 
         return try await bootstrap.connect(host: settings.host, port: settings.port).flatMap { channel in
-            channel.pipeline.handler(type: ClientHandshakeHandler.self).flatMap { handshakeHandler in
-                handshakeHandler.authenticated
-            }.flatMap {
-                channel.pipeline.handler(type: NIOSSHHandler.self)
-            }.map { sshHandler in
-                SSHClientSession(channel: channel, inboundChannelHandler: inboundChannelHandler, sshHandler: sshHandler)
-            }
+            Self.authenticated(on: channel, inboundChannelHandler: inboundChannelHandler)
         }.get()
     }
     
