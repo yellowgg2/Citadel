@@ -8,7 +8,7 @@
 import Foundation
 import XCTest
 import Crypto
-import Citadel
+@testable import Citadel
 import _CryptoExtras
 import NIOSSH
 import NIO
@@ -53,6 +53,60 @@ final class KeyTests: XCTestCase {
         XCTAssertNotNil(openSSHPrivateKey)
     }
     
+    /// `ssh-keygen -a 100 -N test-pass`
+    private static let ed25519PrivateKeyWithManyRounds = """
+        -----BEGIN OPENSSH PRIVATE KEY-----
+        b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABBrZCiDvH
+        Km/Qr2M7hZATAMAAAAZAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIBr3+GrLtxkpkN0d
+        XDFxjBTcn8Nfc0IYO3XTnjwprX1KAAAAkHg3O1MVgSAB+cZCZ5Fj4S7xkgrzcMcEnLIKiG
+        BZKc/OS4PkIDhK3A63ev4F8fS4Khv/X4zwqZKXf834KBgW4AXDGoxEOn7WHQFwWMkPA8Wu
+        pds4FJvruuPmKp4iFpaD90nhD9evfelqfl9kcx35KCSRL9dixilBhQTc2ybqsxtu18bRAP
+        MZ3SX5ROhEMGbegw==
+        -----END OPENSSH PRIVATE KEY-----
+        """
+
+    func testEncryptedED25519PrivateKeyWithManyBCryptRounds() throws {
+        let key = Self.ed25519PrivateKeyWithManyRounds
+
+        let privateKey = try Curve25519.Signing.PrivateKey(sshEd25519: key, decryptionKey: Data("test-pass".utf8))
+        XCTAssertEqual(
+            privateKey.publicKey.rawRepresentation.base64EncodedString(),
+            "Gvf4asu3GSmQ3R1cMXGMFNyfw19zQhg7ddOePCmtfUo="
+        )
+        XCTAssertThrowsError(
+            try Curve25519.Signing.PrivateKey(sshEd25519: key, decryptionKey: Data("wrong".utf8))
+        )
+    }
+
+    /// The number of rounds is read from the file, so without a limit a file could keep the caller busy for hours.
+    func testEncryptedED25519PrivateKeyWithExcessiveBCryptRoundsIsRefused() throws {
+        for rounds in [0, OpenSSH.KDF.maximumBCryptRounds + 1, .max] {
+            let key = try Self.replacingBCryptRounds(of: Self.ed25519PrivateKeyWithManyRounds, with: rounds)
+
+            XCTAssertThrowsError(
+                try Curve25519.Signing.PrivateKey(sshEd25519: key, decryptionKey: Data("test-pass".utf8))
+            ) { error in
+                XCTAssertEqual(
+                    (error as? InvalidOpenSSHKey)?.reason,
+                    InvalidOpenSSHKey.invalidOrUnsupportedBCryptConfig.reason,
+                    "\(rounds) rounds"
+                )
+            }
+        }
+    }
+
+    private static func replacingBCryptRounds(of key: String, with rounds: UInt32) throws -> String {
+        let lines = key.split(separator: "\n")
+        var binary = try XCTUnwrap(Data(base64Encoded: lines.dropFirst().dropLast().joined()))
+        // The key derivation's name, then its options: a 16 byte salt and the rounds.
+        let name = try XCTUnwrap(binary.range(of: Data("bcrypt".utf8)))
+        let start = name.upperBound + 4 + 4 + 16
+        XCTAssertEqual(Array(binary[start..<start + 4]), [0, 0, 0, 100])
+        binary.replaceSubrange(start..<start + 4, with: withUnsafeBytes(of: rounds.bigEndian, Array.init))
+        return [String(lines[0]), binary.base64EncodedString(), String(lines[lines.count - 1])]
+            .joined(separator: "\n")
+    }
+
     func testED25519PrivateKey() throws {
         let key = """
         -----BEGIN OPENSSH PRIVATE KEY-----

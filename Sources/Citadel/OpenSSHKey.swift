@@ -243,6 +243,10 @@ enum OpenSSH {
             case none, bcrypt
         }
         
+        /// The most rounds a key may ask for. The file says how many there are, and each round costs time,
+        /// so an unlimited number would let a file keep the caller busy for hours.
+        static let maximumBCryptRounds: UInt32 = 1024
+        
         case none
         case bcrypt(salt: ByteBuffer, iterations: UInt32)
         
@@ -443,7 +447,7 @@ extension OpenSSH.KDF {
             guard
                 let salt = options.readSSHBuffer(),
                 let rounds: UInt32 = options.readInteger(),
-                rounds < 32
+                (1...Self.maximumBCryptRounds).contains(rounds)
             else {
                 throw InvalidOpenSSHKey.invalidOrUnsupportedBCryptConfig
             }
